@@ -1,0 +1,26 @@
+# Secretos y credenciales (bloqueo estricto para Gitleaks)
+.env
+.env.*
+*.pem
+*.ppk
+*.key
+.aws/
+credentials
+secrets.json
+
+# Material interno del curso y notas locales
+docs/material_curso/
+
+# Python / tests
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.coverage
+
+# Sistema / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
