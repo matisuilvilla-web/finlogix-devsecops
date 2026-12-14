@@ -1,0 +1,66 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  FinLogix Austral SpA - Repositorios Amazon ECR inmutables con escaneo automatico
+  y politica de ciclo de vida para LogixPortal (frontend) y LogixPay-API (backend).
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: finlogix
+    AllowedPattern: "^[a-z0-9-]+$"
+    Description: Nombre base del proyecto para etiquetado de recursos.
+
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+    Description: Ambiente de despliegue.
+
+Resources:
+  FrontendECRRepository:
+    Type: AWS::ECR::Repository
+    # checkov:skip=CKV_AWS_136:AWS Learner Lab restringe KMS CMK; repositorio ECR cifrado con AES256 administrado por AWS
+    Properties:
+      RepositoryName: logix-frontend
+      ImageTagMutability: IMMUTABLE
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EncryptionConfiguration:
+        EncryptionType: AES256
+      LifecyclePolicy:
+        LifecyclePolicyText: '{"rules":[{"rulePriority":1,"description":"Keep last 5 images","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":5},"action":{"type":"expire"}}]}'
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  BackendECRRepository:
+    Type: AWS::ECR::Repository
+    # checkov:skip=CKV_AWS_136:AWS Learner Lab restringe KMS CMK; repositorio ECR cifrado con AES256 administrado por AWS
+    Properties:
+      RepositoryName: logix-backend
+      ImageTagMutability: IMMUTABLE
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EncryptionConfiguration:
+        EncryptionType: AES256
+      LifecyclePolicy:
+        LifecyclePolicyText: '{"rules":[{"rulePriority":1,"description":"Keep last 5 images","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":5},"action":{"type":"expire"}}]}'
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+Outputs:
+  FrontendECRRepositoryUri:
+    Description: URI del repositorio ECR para logix-frontend
+    Value: !GetAtt FrontendECRRepository.RepositoryUri
+
+  BackendECRRepositoryUri:
+    Description: URI del repositorio ECR para logix-backend
+    Value: !GetAtt BackendECRRepository.RepositoryUri

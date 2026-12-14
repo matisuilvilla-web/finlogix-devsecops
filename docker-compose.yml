@@ -1,0 +1,41 @@
+services:
+  backend:
+    build:
+      context: ./backend
+    image: finlogix-logixpay-api:local
+    ports:
+      - "8001:8000"
+    environment:
+      AWS_REGION: "us-east-1"
+      LOCAL_MOCK_SECRET: "${LOCAL_MOCK_SECRET:-false}"
+      SECRET_ARN: "${SECRET_ARN:-}"
+    read_only: true
+    tmpfs:
+      - /tmp:uid=10001,gid=10001
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+    image: finlogix-logixportal:local
+    ports:
+      - "8081:8080"
+    environment:
+      BACKEND_UPSTREAM: "backend:8000"
+    depends_on:
+      backend:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp:uid=101,gid=101
+      - /var/cache/nginx:uid=101,gid=101
+      - /etc/nginx/conf.d:uid=101,gid=101
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: unless-stopped

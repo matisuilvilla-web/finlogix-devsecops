@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>LogixPortal — FinLogix Austral SpA</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div>
+        <h1>LogixPortal</h1>
+        <p class="subtitle">FinLogix Austral SpA · Plataforma de Liquidaciones de Carga</p>
+      </div>
+      <div class="badge-group">
+        <span class="badge" id="az-badge">AZ: --</span>
+        <span class="badge badge-secondary" id="node-badge">Nodo: --</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="card" aria-labelledby="health-title">
+      <div class="card-header">
+        <h2 id="health-title">Estado de Infraestructura Multi-AZ</h2>
+        <button type="button" id="btn-refresh-health" class="btn btn-secondary">Consultar /health</button>
+      </div>
+      <div class="telemetry-grid">
+        <div class="metric">
+          <span class="metric-label">Estado Servicio</span>
+          <strong class="metric-value" id="health-status">Consultando...</strong>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Zona de Disponibilidad</span>
+          <strong class="metric-value highlight" id="health-az">--</strong>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Nodo (Hostname)</span>
+          <strong class="metric-value" id="health-host">--</strong>
+        </div>
+      </div>
+    </section>
+
+    <section class="card" id="auth-section" aria-labelledby="auth-title">
+      <h2 id="auth-title">Autenticación de Operador</h2>
+      <p class="helper-text">
+        Las credenciales se validan en runtime contra AWS Secrets Manager (o modo local controlado) sin almacenarse en el cliente.
+      </p>
+      <form id="login-form" class="form-grid" autocomplete="off">
+        <div class="field">
+          <label for="username">Usuario</label>
+          <input id="username" name="username" type="text" required maxlength="128" placeholder="operador.finlogix">
+        </div>
+        <div class="field">
+          <label for="password">Clave de Acceso</label>
+          <input id="password" name="password" type="password" required maxlength="256" placeholder="Ingrese clave">
+        </div>
+        <div class="actions">
+          <button type="submit" class="btn btn-primary" id="btn-login">Iniciar Sesión</button>
+        </div>
+      </form>
+      <p class="feedback" id="auth-feedback" role="status" aria-live="polite"></p>
+    </section>
+
+    <section class="card hidden" id="liquidaciones-section" aria-labelledby="liq-title">
+      <div class="card-header">
+        <div>
+          <h2 id="liq-title">Liquidaciones de Carga Activas</h2>
+          <p class="helper-text" id="liq-meta">Esperando consulta...</p>
+        </div>
+        <div class="actions-inline">
+          <button type="button" id="btn-reload-liq" class="btn btn-secondary">Actualizar (Probar Balanceo)</button>
+          <button type="button" id="btn-logout" class="btn btn-danger">Cerrar Sesión</button>
+        </div>
+      </div>
+
+      <div class="table-wrapper">
+        <table>
+          <thead>
+            <tr>
+              <th>ID Liquidación</th>
+              <th>Guía</th>
+              <th>Ruta</th>
+              <th>Transportista</th>
+              <th>Monto (CLP)</th>
+              <th>Estado</th>
+              <th>Fecha</th>
+            </tr>
+          </thead>
+          <tbody id="liq-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

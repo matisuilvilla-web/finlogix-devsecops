@@ -1,0 +1,128 @@
+flowchart TB
+    %% =========================================================================
+    %% FINLOGIX AUSTRAL SPA - ARQUITECTURA MULTI-AZ Y DEVSECOPS (NIST SP 800-53 Rev. 5)
+    %% =========================================================================
+
+    DEV["Ingeniero DevSecOps / GitHub Repo (branch main y PRs)"]
+    USER["Operador Logistico (Navegador Web HTTPS/HTTP)"]
+
+    %% -------------------------------------------------------------------------
+    %% PLANO 1: PLANO DEVSECOPS (GITHUB ACTIONS CI/CD)
+    %% -------------------------------------------------------------------------
+    subgraph P_DEVSECOPS["Plano DevSecOps - Pipeline CI/CD (.github/workflows/devsecops.yml)"]
+        direction LR
+        G1["Gate 1: Secretos (Gitleaks CLI --redact)"]
+        G2["Gate 2: IaC (cfn-lint + Checkov CloudFormation)"]
+        G3["Gate 3: App y Contenedores (pytest + UID != 0 + Trivy CRITICAL)"]
+        DEPLOY["Deploy AWS (configure-aws-credentials STS Learner Lab)"]
+        ECR_STK["1. Stack finlogix-ecr (infra/ecr.yaml)"]
+        ECR_PUSH["2. Docker Build y Push Tag Inmutable SHA"]
+        PLAT_STK["3. Stack finlogix-platform (infra/template.yaml)"]
+        SSM_CMD["4. SSM SendCommand (/usr/local/bin/deploy-containers.sh)"]
+        SMOKE["5. Smoke Test ALB (/ y /health) + Step Summary"]
+
+        G1 --> G2 --> G3 --> DEPLOY --> ECR_STK --> ECR_PUSH --> PLAT_STK --> SSM_CMD --> SMOKE
+    end
+
+    DEV -->|"push / pull_request"| G1
+
+    %% -------------------------------------------------------------------------
+    %% PLANO 2: PLANO DE INFRAESTRUCTURA MULTI-AZ (AWS us-east-1)
+    %% -------------------------------------------------------------------------
+    subgraph P_INFRA["Plano de Infraestructura Multi-AZ - AWS us-east-1 (Learner Lab)"]
+        direction TB
+
+        subgraph SERVICIOS_REG["Servicios Compartidos y Auditoria (us-east-1)"]
+            direction LR
+            ECR_FE["Amazon ECR: logix-frontend (IMMUTABLE, ScanOnPush, AES256, Last 5)"]
+            ECR_BE["Amazon ECR: logix-backend (IMMUTABLE, ScanOnPush, AES256, Last 5)"]
+            SM["AWS Secrets Manager: AppSecret (username + password 32-char)"]
+            SSM["AWS Systems Manager (Session Manager + RunCommand)"]
+            CT["AWS CloudTrail: AuditTrail (Multi-Region, Sin CW Logs)"]
+            S3["S3 AuditLogsBucket (AES256, Versioning, PublicAccessBlock, Deny Delete LabRole)"]
+            CT -->|"LogFileValidation"| S3
+        end
+
+        subgraph VPC["VPC 10.20.0.0/16 + InternetGateway + PublicRouteTable (Sin NAT Gateway)"]
+            direction TB
+            ALB["Application Load Balancer (internet-facing, HTTP :80, ALBSecurityGroup)"]
+
+            subgraph AZ1["Zona de Disponibilidad us-east-1a"]
+                direction TB
+                PUB1["PublicSubnetAZ1 (10.20.1.0/24)"]
+                COMP1["ComputeSubnetAZ1 (10.20.11.0/24)"]
+                EC2_1["ComputeInstanceAZ1 (t3.micro AL2023, EBS gp3 20GB cifrado, IMDSv2, LabRole)"]
+            end
+
+            subgraph AZ2["Zona de Disponibilidad us-east-1b"]
+                direction TB
+                PUB2["PublicSubnetAZ2 (10.20.2.0/24)"]
+                COMP2["ComputeSubnetAZ2 (10.20.12.0/24)"]
+                EC2_2["ComputeInstanceAZ2 (t3.micro AL2023, EBS gp3 20GB cifrado, IMDSv2, LabRole)"]
+            end
+
+            ALB --- PUB1
+            ALB --- PUB2
+            PUB1 -.-> COMP1
+            PUB2 -.-> COMP2
+            COMP1 --- EC2_1
+            COMP2 --- EC2_2
+        end
+    end
+
+    %% -------------------------------------------------------------------------
+    %% PLANO 3: PLANO DE APLICACION (CONTENEDORES ENDURECIDOS EN RED finlogix-net)
+    %% -------------------------------------------------------------------------
+    subgraph P_APP["Plano de Aplicacion - Contenedores Endurecidos (Docker finlogix-net en AZ1 y AZ2)"]
+        direction LR
+
+        subgraph NODE1["Nodo AZ1 (ComputeSecurityGroup: :8080 y :8000 solo desde ALBSecurityGroup)"]
+            direction TB
+            FE1["frontend: LogixPortal Nginx (UID 101, :8080, read-only, cap-drop ALL)"]
+            BE1["backend: LogixPay-API FastAPI (UID 10001, :8000, read-only, cap-drop ALL)"]
+            FE1 -->|"/api/* y /health via finlogix-net"| BE1
+        end
+
+        subgraph NODE2["Nodo AZ2 (ComputeSecurityGroup: :8080 y :8000 solo desde ALBSecurityGroup)"]
+            direction TB
+            FE2["frontend: LogixPortal Nginx (UID 101, :8080, read-only, cap-drop ALL)"]
+            BE2["backend: LogixPay-API FastAPI (UID 10001, :8000, read-only, cap-drop ALL)"]
+            FE2 -->|"/api/* y /health via finlogix-net"| BE2
+        end
+    end
+
+    %% Conexiones entre planos
+    USER -->|"HTTP :80"| ALB
+    ALB -->|"Default / -> TG :8080"| FE1
+    ALB -->|"Default / -> TG :8080"| FE2
+    ALB -->|"/api/* y /health -> TG :8000"| BE1
+    ALB -->|"/api/* y /health -> TG :8000"| BE2
+
+    ECR_PUSH --> ECR_FE
+    ECR_PUSH --> ECR_BE
+    ECR_FE -.->|"docker pull via HTTPS 443"| EC2_1
+    ECR_FE -.->|"docker pull via HTTPS 443"| EC2_2
+    ECR_BE -.->|"docker pull via HTTPS 443"| EC2_1
+    ECR_BE -.->|"docker pull via HTTPS 443"| EC2_2
+
+    SSM_CMD -->|"AWS-RunShellScript"| SSM
+    SSM -->|"deploy-containers.sh"| EC2_1
+    SSM -->|"deploy-containers.sh"| EC2_2
+
+    BE1 -->|"boto3 GetSecretValue (LabRole)"| SM
+    BE2 -->|"boto3 GetSecretValue (LabRole)"| SM
+    SMOKE -->|"curl -fsS / y /health"| ALB
+
+    EC2_1 --- NODE1
+    EC2_2 --- NODE2
+
+    %% -------------------------------------------------------------------------
+    %% 4 CAPAS DE CONTROLES NIST SP 800-53 REV. 5
+    %% -------------------------------------------------------------------------
+    subgraph NIST["4 Capas de Controles NIST SP 800-53 Rev. 5"]
+        direction LR
+        C1["Capa 1 - Identidad y Acceso (AC-3, AC-6, IA-5): LabInstanceProfile/LabRole sin crear IAM, IMDSv2 HttpTokens required, JWT HS256 con clave derivada de Secrets Manager, contenedores no-root UID 101 y 10001"]
+        C2["Capa 2 - Red y Fronteras (SC-7): Security Groups encadenados ALBSecurityGroup -> ComputeSecurityGroup, puerto 22 cerrado, administracion exclusiva via SSM, egreso minimo HTTPS 443 / DNS 53 / NTP 123 / IMDSv2"]
+        C3["Capa 3 - Datos y Contenedores (SC-28, CM-6, SI-2): S3 SSE-AES256 y ECR AES256, EBS gp3 cifrado, rootfs read-only con cap-drop ALL y no-new-privileges, tag IMMUTABLE, ScanOnPush, gates Gitleaks/cfn-lint/Checkov/Trivy"]
+        C4["Capa 4 - Auditoria y Resiliencia (AU-2, AU-12, CP-10): CloudTrail Multi-Region con LogFileValidation hacia S3 versionado con PublicAccessBlock y Deny Delete para LabRole, arquitectura Multi-AZ us-east-1a y us-east-1b"]
+    end

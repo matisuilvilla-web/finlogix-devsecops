@@ -1,0 +1,360 @@
+name: FinLogix DevSecOps Pipeline
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: devsecops-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  AWS_REGION: us-east-1
+  ECR_STACK_NAME: finlogix-ecr
+  PLATFORM_STACK_NAME: finlogix-platform
+
+jobs:
+  gate-1-secrets:
+    name: Gate 1 - Secret Scanning (Gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install official Gitleaks CLI
+        run: |
+          set -euo pipefail
+          GITLEAKS_VERSION="8.30.1"
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          sudo install -m 0755 /tmp/gitleaks /usr/local/bin/gitleaks
+          rm -f /tmp/gitleaks /tmp/gitleaks.tar.gz
+          gitleaks version
+
+      - name: Run Gitleaks secret detection
+        run: gitleaks detect --source . --verbose --redact
+
+  gate-2-iac:
+    name: Gate 2 - IaC Linting & Security (cfn-lint + Checkov)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install cfn-lint and Checkov
+        run: pip install --no-cache-dir cfn-lint checkov
+
+      - name: Run cfn-lint on CloudFormation templates
+        run: cfn-lint infra/ecr.yaml infra/template.yaml
+
+      - name: Run Checkov on CloudFormation templates
+        run: checkov -f infra/ecr.yaml -f infra/template.yaml --framework cloudformation --compact
+
+  gate-3-containers:
+    name: Gate 3 - Unit Tests, Non-Root & Trivy CRITICAL Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install backend dependencies and test tools
+        run: pip install --no-cache-dir -r backend/requirements.txt pytest httpx
+
+      - name: Run backend unit tests (pytest)
+        run: pytest
+
+      - name: Build Docker images with immutable commit SHA tag
+        run: |
+          set -euo pipefail
+          docker build -t "logix-backend:${GITHUB_SHA}" ./backend
+          docker build -t "logix-frontend:${GITHUB_SHA}" ./frontend
+
+      - name: Verify both containers run as non-root (UID != 0)
+        run: |
+          set -euo pipefail
+          for IMG in "logix-backend:${GITHUB_SHA}" "logix-frontend:${GITHUB_SHA}"; do
+            UID_OUT="$(docker run --rm --entrypoint id "${IMG}" -u)"
+            echo "Image ${IMG} runs as UID=${UID_OUT}"
+            if [ -z "${UID_OUT}" ] || [ "${UID_OUT}" = "0" ]; then
+              echo "ERROR: ${IMG} runs as root (UID=${UID_OUT})" >&2
+              exit 1
+            fi
+          done
+
+      - name: Install official Trivy CLI
+        run: |
+          set -euo pipefail
+          curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin
+          trivy --version
+
+      - name: Scan container images for CRITICAL vulnerabilities (Trivy)
+        run: |
+          set -euo pipefail
+          trivy image --severity CRITICAL --ignore-unfixed --exit-code 1 "logix-backend:${GITHUB_SHA}"
+          trivy image --severity CRITICAL --ignore-unfixed --exit-code 1 "logix-frontend:${GITHUB_SHA}"
+
+  deploy-aws:
+    name: Deploy Multi-AZ Platform to AWS Learner Lab
+    needs: [gate-1-secrets, gate-2-iac, gate-3-containers]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (Learner Lab STS)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+
+      - name: Deploy ECR CloudFormation stack (finlogix-ecr)
+        run: |
+          set -euo pipefail
+          aws cloudformation deploy \
+            --region "${AWS_REGION}" \
+            --stack-name "${ECR_STACK_NAME}" \
+            --template-file infra/ecr.yaml \
+            --no-fail-on-empty-changeset
+
+          FRONTEND_REPO_URI="$(aws cloudformation describe-stacks \
+            --region "${AWS_REGION}" \
+            --stack-name "${ECR_STACK_NAME}" \
+            --query "Stacks[0].Outputs[?OutputKey=='FrontendECRRepositoryUri'].OutputValue" \
+            --output text)"
+
+          BACKEND_REPO_URI="$(aws cloudformation describe-stacks \
+            --region "${AWS_REGION}" \
+            --stack-name "${ECR_STACK_NAME}" \
+            --query "Stacks[0].Outputs[?OutputKey=='BackendECRRepositoryUri'].OutputValue" \
+            --output text)"
+
+          echo "FRONTEND_REPO_URI=${FRONTEND_REPO_URI}" >> "${GITHUB_ENV}"
+          echo "BACKEND_REPO_URI=${BACKEND_REPO_URI}" >> "${GITHUB_ENV}"
+          echo "FRONTEND_IMAGE_URI=${FRONTEND_REPO_URI}:${GITHUB_SHA}" >> "${GITHUB_ENV}"
+          echo "BACKEND_IMAGE_URI=${BACKEND_REPO_URI}:${GITHUB_SHA}" >> "${GITHUB_ENV}"
+
+      - name: Login to Amazon ECR, build and push immutable SHA images
+        run: |
+          set -euo pipefail
+          ECR_REGISTRY="${FRONTEND_REPO_URI%/*}"
+          aws ecr get-login-password --region "${AWS_REGION}" \
+            | docker login --username AWS --password-stdin "${ECR_REGISTRY}"
+
+          docker build -t "${FRONTEND_IMAGE_URI}" ./frontend
+          docker build -t "${BACKEND_IMAGE_URI}" ./backend
+
+          if aws ecr describe-images \
+            --region "${AWS_REGION}" \
+            --repository-name logix-frontend \
+            --image-ids "imageTag=${GITHUB_SHA}" >/dev/null 2>&1; then
+            echo "Tag ${GITHUB_SHA} ya existe en logix-frontend (IMMUTABLE); omitiendo push."
+          else
+            docker push "${FRONTEND_IMAGE_URI}"
+          fi
+
+          if aws ecr describe-images \
+            --region "${AWS_REGION}" \
+            --repository-name logix-backend \
+            --image-ids "imageTag=${GITHUB_SHA}" >/dev/null 2>&1; then
+            echo "Tag ${GITHUB_SHA} ya existe en logix-backend (IMMUTABLE); omitiendo push."
+          else
+            docker push "${BACKEND_IMAGE_URI}"
+          fi
+
+      - name: Detect whether platform stack is a redeploy
+        run: |
+          set -euo pipefail
+          STACK_STATUS="$(aws cloudformation describe-stacks \
+            --region "${AWS_REGION}" \
+            --stack-name "${PLATFORM_STACK_NAME}" \
+            --query "Stacks[0].StackStatus" \
+            --output text 2>/dev/null || echo "DOES_NOT_EXIST")"
+          echo "Previous platform stack status: ${STACK_STATUS}"
+          if [ "${STACK_STATUS}" != "DOES_NOT_EXIST" ] && [ "${STACK_STATUS}" != "ROLLBACK_COMPLETE" ]; then
+            echo "PLATFORM_REDEPLOY=true" >> "${GITHUB_ENV}"
+          else
+            echo "PLATFORM_REDEPLOY=false" >> "${GITHUB_ENV}"
+          fi
+
+      - name: Deploy Multi-AZ platform CloudFormation stack (finlogix-platform)
+        run: |
+          set -euo pipefail
+          aws cloudformation deploy \
+            --region "${AWS_REGION}" \
+            --stack-name "${PLATFORM_STACK_NAME}" \
+            --template-file infra/template.yaml \
+            --parameter-overrides \
+              FrontendImageUri="${FRONTEND_IMAGE_URI}" \
+              BackendImageUri="${BACKEND_IMAGE_URI}" \
+            --no-fail-on-empty-changeset
+
+          get_output() {
+            aws cloudformation describe-stacks \
+              --region "${AWS_REGION}" \
+              --stack-name "${PLATFORM_STACK_NAME}" \
+              --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" \
+              --output text
+          }
+
+          {
+            echo "ALB_DNS=$(get_output ALBDNSName)"
+            echo "FRONTEND_URL=$(get_output FrontendURL)"
+            echo "BACKEND_HEALTH_URL=$(get_output BackendHealthURL)"
+            echo "INSTANCE_AZ1_ID=$(get_output InstanceAZ1Id)"
+            echo "INSTANCE_AZ2_ID=$(get_output InstanceAZ2Id)"
+            echo "INSTANCE_AZ1_IP=$(get_output InstanceAZ1PublicIp)"
+            echo "INSTANCE_AZ2_IP=$(get_output InstanceAZ2PublicIp)"
+            echo "S3_BUCKET_NAME=$(get_output S3BucketName)"
+            echo "SECRET_ARN=$(get_output SecretArn)"
+          } >> "${GITHUB_ENV}"
+
+      - name: Update containers on existing EC2 instances via SSM RunCommand
+        if: env.PLATFORM_REDEPLOY == 'true'
+        run: |
+          set -euo pipefail
+          echo "Esperando instancias SSM Online: ${INSTANCE_AZ1_ID}, ${INSTANCE_AZ2_ID}"
+          for attempt in $(seq 1 18); do
+            STATUS_1="$(aws ssm describe-instance-information \
+              --region "${AWS_REGION}" \
+              --filters "Key=InstanceIds,Values=${INSTANCE_AZ1_ID}" \
+              --query "InstanceInformationList[0].PingStatus" \
+              --output text 2>/dev/null || echo "Unknown")"
+            STATUS_2="$(aws ssm describe-instance-information \
+              --region "${AWS_REGION}" \
+              --filters "Key=InstanceIds,Values=${INSTANCE_AZ2_ID}" \
+              --query "InstanceInformationList[0].PingStatus" \
+              --output text 2>/dev/null || echo "Unknown")"
+            echo "Intento ${attempt}/18 -> ${INSTANCE_AZ1_ID}=${STATUS_1}, ${INSTANCE_AZ2_ID}=${STATUS_2}"
+            if [ "${STATUS_1}" = "Online" ] && [ "${STATUS_2}" = "Online" ]; then
+              break
+            fi
+            if [ "${attempt}" -eq 18 ]; then
+              echo "ERROR: Instancias SSM no quedaron Online a tiempo." >&2
+              exit 1
+            fi
+            sleep 10
+          done
+
+          COMMAND_ID="$(aws ssm send-command \
+            --region "${AWS_REGION}" \
+            --document-name "AWS-RunShellScript" \
+            --instance-ids "${INSTANCE_AZ1_ID}" "${INSTANCE_AZ2_ID}" \
+            --comment "FinLogix container rollout ${GITHUB_SHA}" \
+            --parameters "commands=[\"/usr/local/bin/deploy-containers.sh '${FRONTEND_IMAGE_URI}' '${BACKEND_IMAGE_URI}'\"]" \
+            --query "Command.CommandId" \
+            --output text)"
+          echo "SSM CommandId=${COMMAND_ID}"
+
+          for INSTANCE_ID in "${INSTANCE_AZ1_ID}" "${INSTANCE_AZ2_ID}"; do
+            for poll in $(seq 1 30); do
+              INV_STATUS="$(aws ssm get-command-invocation \
+                --region "${AWS_REGION}" \
+                --command-id "${COMMAND_ID}" \
+                --instance-id "${INSTANCE_ID}" \
+                --query "Status" \
+                --output text 2>/dev/null || echo "Pending")"
+              echo "SSM ${INSTANCE_ID} status=${INV_STATUS} (poll ${poll}/30)"
+              case "${INV_STATUS}" in
+                Success)
+                  aws ssm get-command-invocation \
+                    --region "${AWS_REGION}" \
+                    --command-id "${COMMAND_ID}" \
+                    --instance-id "${INSTANCE_ID}" \
+                    --query "StandardOutputContent" \
+                    --output text
+                  break
+                  ;;
+                Cancelled|TimedOut|Failed|Cancelling)
+                  aws ssm get-command-invocation \
+                    --region "${AWS_REGION}" \
+                    --command-id "${COMMAND_ID}" \
+                    --instance-id "${INSTANCE_ID}" \
+                    --query "{Stdout:StandardOutputContent,Stderr:StandardErrorContent}" \
+                    --output json
+                  exit 1
+                  ;;
+                *)
+                  if [ "${poll}" -eq 30 ]; then
+                    echo "ERROR: Timeout esperando SSM en ${INSTANCE_ID}" >&2
+                    exit 1
+                  fi
+                  sleep 10
+                  ;;
+              esac
+            done
+          done
+
+      - name: Wait for ALB readiness and run HTTP smoke tests
+        run: |
+          set -euo pipefail
+          echo "Esperando respuesta del ALB en http://${ALB_DNS} (max 5 minutos)..."
+          for attempt in $(seq 1 30); do
+            if curl -fsS --max-time 5 "http://${ALB_DNS}/" >/dev/null \
+              && curl -fsS --max-time 5 "http://${ALB_DNS}/health" >/dev/null; then
+              echo "ALB disponible en intento ${attempt}/30."
+              break
+            fi
+            if [ "${attempt}" -eq 30 ]; then
+              echo "ERROR: ALB no respondio tras 5 minutos." >&2
+              exit 1
+            fi
+            sleep 10
+          done
+
+          curl -fsS "http://${ALB_DNS}/" >/dev/null
+          HEALTH_BODY="$(curl -fsS "http://${ALB_DNS}/health")"
+          echo "Smoke test /health OK: ${HEALTH_BODY}"
+          echo "HEALTH_BODY=${HEALTH_BODY}" >> "${GITHUB_ENV}"
+
+      - name: Publish deployment outputs to GitHub Step Summary
+        if: always() && env.ALB_DNS != ''
+        run: |
+          {
+            echo "## FinLogix Austral SpA - Despliegue Multi-AZ completado"
+            echo ""
+            echo "- **Commit SHA:** \`${GITHUB_SHA}\`"
+            echo "- **Frontend Image:** \`${FRONTEND_IMAGE_URI:-N/A}\`"
+            echo "- **Backend Image:** \`${BACKEND_IMAGE_URI:-N/A}\`"
+            echo "- **Redeploy SSM:** \`${PLATFORM_REDEPLOY:-false}\`"
+            echo ""
+            echo "| Output | Valor |"
+            echo "| :--- | :--- |"
+            echo "| \`FrontendECRRepositoryUri\` | \`${FRONTEND_REPO_URI:-N/A}\` |"
+            echo "| \`BackendECRRepositoryUri\` | \`${BACKEND_REPO_URI:-N/A}\` |"
+            echo "| \`ALBDNSName\` | \`${ALB_DNS:-N/A}\` |"
+            echo "| \`FrontendURL\` | ${FRONTEND_URL:-N/A} |"
+            echo "| \`BackendHealthURL\` | ${BACKEND_HEALTH_URL:-N/A} |"
+            echo "| \`InstanceAZ1Id\` | \`${INSTANCE_AZ1_ID:-N/A}\` |"
+            echo "| \`InstanceAZ2Id\` | \`${INSTANCE_AZ2_ID:-N/A}\` |"
+            echo "| \`InstanceAZ1PublicIp\` | \`${INSTANCE_AZ1_IP:-N/A}\` |"
+            echo "| \`InstanceAZ2PublicIp\` | \`${INSTANCE_AZ2_IP:-N/A}\` |"
+            echo "| \`S3BucketName\` | \`${S3_BUCKET_NAME:-N/A}\` |"
+            echo "| \`SecretArn\` | \`${SECRET_ARN:-N/A}\` |"
+            echo ""
+            echo "### Respuesta Smoke Test \`/health\`"
+            echo "\`\`\`json"
+            echo "${HEALTH_BODY:-{}}"
+            echo "\`\`\`"
+          } >> "${GITHUB_STEP_SUMMARY}"

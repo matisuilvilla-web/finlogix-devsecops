@@ -1,0 +1,742 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  FinLogix Austral SpA - Infraestructura Multi-AZ endurecida en AWS Academy Learner Lab
+  alineada a NIST SP 800-53 Rev. 5 (AC-3, AC-6, IA-5, SC-7, SC-28, AU-2/AU-12).
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: finlogix
+    AllowedPattern: "^[a-z0-9-]+$"
+    Description: Nombre base del proyecto para etiquetado y nombrado de recursos.
+
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+    Description: Ambiente de despliegue.
+
+  LabInstanceProfileName:
+    Type: String
+    Default: LabInstanceProfile
+    Description: Nombre del InstanceProfile preexistente en AWS Academy Learner Lab (adjunta LabRole).
+
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: AMI oficial mas reciente de Amazon Linux 2023 via SSM Parameter Store publico.
+
+  AvailabilityZoneA:
+    Type: AWS::EC2::AvailabilityZone::Name
+    Default: us-east-1a
+    Description: Primera Zona de Disponibilidad en us-east-1.
+
+  AvailabilityZoneB:
+    Type: AWS::EC2::AvailabilityZone::Name
+    Default: us-east-1b
+    Description: Segunda Zona de Disponibilidad en us-east-1.
+
+  FrontendImageUri:
+    Type: String
+    MinLength: 1
+    Description: URI completa e inmutable de la imagen ECR para logix-frontend (con tag SHA desde stack finlogix-ecr).
+
+  BackendImageUri:
+    Type: String
+    MinLength: 1
+    Description: URI completa e inmutable de la imagen ECR para logix-backend (con tag SHA desde stack finlogix-ecr).
+
+Resources:
+  # ===========================================================================
+  # 1. RED MULTI-AZ (10.20.0.0/16 en us-east-1a y us-east-1b, sin NAT Gateway)
+  # ===========================================================================
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.20.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-${Environment}-vpc"
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-${Environment}-igw"
+
+  VPCGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-${Environment}-public-rt"
+
+  DefaultPublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: VPCGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetAZ1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.20.1.0/24
+      AvailabilityZone: !Ref AvailabilityZoneA
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-${Environment}-public-az1"
+
+  PublicSubnetAZ2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.20.2.0/24
+      AvailabilityZone: !Ref AvailabilityZoneB
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-${Environment}-public-az2"
+
+  ComputeSubnetAZ1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.20.11.0/24
+      AvailabilityZone: !Ref AvailabilityZoneA
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-${Environment}-compute-az1"
+
+  ComputeSubnetAZ2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.20.12.0/24
+      AvailabilityZone: !Ref AvailabilityZoneB
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-${Environment}-compute-az2"
+
+  PublicSubnetAZ1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetAZ1
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnetAZ2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetAZ2
+      RouteTableId: !Ref PublicRouteTable
+
+  ComputeSubnetAZ1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref ComputeSubnetAZ1
+      RouteTableId: !Ref PublicRouteTable
+
+  ComputeSubnetAZ2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref ComputeSubnetAZ2
+      RouteTableId: !Ref PublicRouteTable
+
+  # ===========================================================================
+  # 2. SECURITY GROUPS ENCADENADOS (SC-7 / AC-6, puerto 22 cerrado)
+  # ===========================================================================
+  ComputeSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: SG de nodos EC2; solo acepta trafico 8080/8000 desde ALBSecurityGroup
+      VpcId: !Ref VPC
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS saliente para DNF AL2023, ECR, Secrets Manager, SSM y S3
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 169.254.169.254/32
+          Description: Acceso a IMDSv2 en enlace local
+        - IpProtocol: udp
+          FromPort: 53
+          ToPort: 53
+          CidrIp: 10.20.0.2/32
+          Description: Resolucion DNS VPC UDP hacia AmazonProvidedDNS
+        - IpProtocol: tcp
+          FromPort: 53
+          ToPort: 53
+          CidrIp: 10.20.0.2/32
+          Description: Resolucion DNS VPC TCP hacia AmazonProvidedDNS
+        - IpProtocol: udp
+          FromPort: 123
+          ToPort: 123
+          CidrIp: 169.254.169.123/32
+          Description: Sincronizacion NTP via Amazon Time Sync Service
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-${Environment}-compute-sg"
+
+  ALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    # checkov:skip=CKV_AWS_260:ALB publico HTTP 80 requerido en Learner Lab sin dominio propio ni ACM; egreso restringido a ComputeSecurityGroup
+    Properties:
+      GroupDescription: SG del Application Load Balancer internet-facing (HTTP 80)
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: Ingreso HTTP publico al Application Load Balancer
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          DestinationSecurityGroupId: !GetAtt ComputeSecurityGroup.GroupId
+          Description: Reenvio de trafico hacia Nginx Frontend en ComputeSecurityGroup
+        - IpProtocol: tcp
+          FromPort: 8000
+          ToPort: 8000
+          DestinationSecurityGroupId: !GetAtt ComputeSecurityGroup.GroupId
+          Description: Reenvio de trafico hacia FastAPI Backend en ComputeSecurityGroup
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-${Environment}-alb-sg"
+
+  ComputeIngressFrontendFromALB:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt ComputeSecurityGroup.GroupId
+      IpProtocol: tcp
+      FromPort: 8080
+      ToPort: 8080
+      SourceSecurityGroupId: !GetAtt ALBSecurityGroup.GroupId
+      Description: Ingreso HTTP 8080 exclusivo desde ALBSecurityGroup
+
+  ComputeIngressBackendFromALB:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt ComputeSecurityGroup.GroupId
+      IpProtocol: tcp
+      FromPort: 8000
+      ToPort: 8000
+      SourceSecurityGroupId: !GetAtt ALBSecurityGroup.GroupId
+      Description: Ingreso HTTP 8000 exclusivo desde ALBSecurityGroup
+
+  # ===========================================================================
+  # 3. SECRETOS, S3 Y AUDITORIA CLOUDTRAIL
+  # ===========================================================================
+  AppSecret:
+    Type: AWS::SecretsManager::Secret
+    # checkov:skip=CKV_AWS_149:AWS Learner Lab restringe kms:CreateKey para KMS CMK; Secrets Manager usa cifrado por defecto aws/secretsmanager
+    Properties:
+      Name: !Sub "${ProjectName}-${Environment}-app-secret"
+      Description: Credenciales de operador y semilla criptografica JWT para LogixPay-API
+      GenerateSecretString:
+        SecretStringTemplate: '{"username":"operador.finlogix"}'
+        GenerateStringKey: password
+        PasswordLength: 32
+        ExcludePunctuation: true
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  AuditLogsBucket:
+    Type: AWS::S3::Bucket
+    # checkov:skip=CKV_AWS_18:Bucket dedicado exclusivamente a auditoria CloudTrail; access logging requeriria bucket adicional sin logging recursivo en Learner Lab
+    Properties:
+      BucketName: !Sub "${ProjectName}-audit-logs-${AWS::AccountId}-${AWS::Region}"
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+            BucketKeyEnabled: true
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      LifecycleConfiguration:
+        Rules:
+          - Id: AbortIncompleteMultipartAndExpireOldVersions
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 90
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  AuditLogsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref AuditLogsBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AWSCloudTrailAclCheck
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:GetBucketAcl
+            Resource: !GetAtt AuditLogsBucket.Arn
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub "arn:aws:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${ProjectName}-audit-trail"
+          - Sid: AWSCloudTrailWrite
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub "${AuditLogsBucket.Arn}/AWSLogs/${AWS::AccountId}/*"
+            Condition:
+              StringEquals:
+                s3:x-amz-acl: bucket-owner-full-control
+                AWS:SourceArn: !Sub "arn:aws:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${ProjectName}-audit-trail"
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt AuditLogsBucket.Arn
+              - !Sub "${AuditLogsBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+          - Sid: DenyDeleteFromLabRole
+            Effect: Deny
+            Principal: "*"
+            Action:
+              - s3:DeleteBucket
+              - s3:DeleteObject
+              - s3:DeleteObjectVersion
+            Resource:
+              - !GetAtt AuditLogsBucket.Arn
+              - !Sub "${AuditLogsBucket.Arn}/*"
+            Condition:
+              ArnLike:
+                aws:PrincipalArn:
+                  - !Sub "arn:aws:sts::${AWS::AccountId}:assumed-role/LabRole/*"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:role/LabRole"
+
+  AuditTrail:
+    Type: AWS::CloudTrail::Trail
+    # checkov:skip=CKV_AWS_35:AWS Learner Lab restringe creacion de KMS CMK; el bucket destino AuditLogsBucket aplica cifrado SSE-AES256 en reposo
+    DependsOn: AuditLogsBucketPolicy
+    Properties:
+      TrailName: !Sub "${ProjectName}-audit-trail"
+      S3BucketName: !Ref AuditLogsBucket
+      IsLogging: true
+      IsMultiRegionTrail: true
+      IncludeGlobalServiceEvents: true
+      EnableLogFileValidation: true
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ===========================================================================
+  # 4. COMPUTO MULTI-AZ (2 EC2 t3.micro Amazon Linux 2023, IMDSv2, EBS gp3)
+  # ===========================================================================
+  ComputeInstanceAZ1:
+    Type: AWS::EC2::Instance
+    # checkov:skip=CKV_AWS_88:Learner Lab prohibe NAT Gateway (AGENTS.md); IP publica usada solo para egreso HTTPS 443 (ECR/SSM/SecretsManager), ingreso 0.0.0.0/0 bloqueado por ComputeSecurityGroup
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: t3.micro
+      IamInstanceProfile: !Ref LabInstanceProfileName
+      Monitoring: true
+      MetadataOptions:
+        HttpEndpoint: enabled
+        HttpTokens: required
+        HttpPutResponseHopLimit: 2
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeType: gp3
+            VolumeSize: 20
+            Encrypted: true
+            DeleteOnTermination: true
+      NetworkInterfaces:
+        - DeviceIndex: "0"
+          AssociatePublicIpAddress: true
+          DeleteOnTermination: true
+          SubnetId: !Ref ComputeSubnetAZ1
+          GroupSet:
+            - !GetAtt ComputeSecurityGroup.GroupId
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euo pipefail
+
+          dnf install -y docker
+          systemctl enable --now docker
+          systemctl enable --now amazon-ssm-agent || true
+
+          cat <<EOF > /etc/finlogix.env
+          AWS_REGION="${AWS::Region}"
+          AWS_ACCOUNT_ID="${AWS::AccountId}"
+          SECRET_ARN="${AppSecret}"
+          EOF
+          chmod 600 /etc/finlogix.env
+
+          cat <<'DEPLOY_EOF' > /usr/local/bin/deploy-containers.sh
+          #!/bin/bash
+          set -euo pipefail
+
+          if [ "$#" -lt 2 ] || [ -z "$1" ] || [ -z "$2" ]; then
+            echo "Uso: $0 <frontend_image_uri> <backend_image_uri>" >&2
+            exit 1
+          fi
+
+          FRONTEND_IMAGE="$1"
+          BACKEND_IMAGE="$2"
+
+          # shellcheck disable=SC1091
+          source /etc/finlogix.env
+
+          docker network inspect finlogix-net >/dev/null 2>&1 || docker network create finlogix-net
+
+          aws ecr get-login-password --region "$AWS_REGION" \
+            | docker login --username AWS --password-stdin "$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com"
+
+          docker pull "$BACKEND_IMAGE"
+          docker pull "$FRONTEND_IMAGE"
+
+          docker rm -f frontend backend || true
+
+          docker run -d \
+            --name backend \
+            --network finlogix-net \
+            --restart unless-stopped \
+            -p 8000:8000 \
+            --read-only \
+            --tmpfs /tmp:rw,nosuid,nodev,uid=10001,gid=10001 \
+            --security-opt no-new-privileges:true \
+            --cap-drop ALL \
+            -e SECRET_ARN="$SECRET_ARN" \
+            -e AWS_REGION="$AWS_REGION" \
+            -e AWS_DEFAULT_REGION="$AWS_REGION" \
+            "$BACKEND_IMAGE"
+
+          docker run -d \
+            --name frontend \
+            --network finlogix-net \
+            --restart unless-stopped \
+            -p 8080:8080 \
+            --read-only \
+            --tmpfs /tmp:rw,nosuid,nodev,uid=101,gid=101 \
+            --tmpfs /var/cache/nginx:rw,nosuid,nodev,uid=101,gid=101 \
+            --tmpfs /etc/nginx/conf.d:rw,nosuid,nodev,uid=101,gid=101 \
+            --security-opt no-new-privileges:true \
+            --cap-drop ALL \
+            -e BACKEND_UPSTREAM="backend:8000" \
+            "$FRONTEND_IMAGE"
+
+          docker image prune -f || true
+          DEPLOY_EOF
+          chmod 755 /usr/local/bin/deploy-containers.sh
+
+          /usr/local/bin/deploy-containers.sh "${FrontendImageUri}" "${BackendImageUri}"
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-${Environment}-node-az1"
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  ComputeInstanceAZ2:
+    Type: AWS::EC2::Instance
+    # checkov:skip=CKV_AWS_88:Learner Lab prohibe NAT Gateway (AGENTS.md); IP publica usada solo para egreso HTTPS 443 (ECR/SSM/SecretsManager), ingreso 0.0.0.0/0 bloqueado por ComputeSecurityGroup
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: t3.micro
+      IamInstanceProfile: !Ref LabInstanceProfileName
+      Monitoring: true
+      MetadataOptions:
+        HttpEndpoint: enabled
+        HttpTokens: required
+        HttpPutResponseHopLimit: 2
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeType: gp3
+            VolumeSize: 20
+            Encrypted: true
+            DeleteOnTermination: true
+      NetworkInterfaces:
+        - DeviceIndex: "0"
+          AssociatePublicIpAddress: true
+          DeleteOnTermination: true
+          SubnetId: !Ref ComputeSubnetAZ2
+          GroupSet:
+            - !GetAtt ComputeSecurityGroup.GroupId
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euo pipefail
+
+          dnf install -y docker
+          systemctl enable --now docker
+          systemctl enable --now amazon-ssm-agent || true
+
+          cat <<EOF > /etc/finlogix.env
+          AWS_REGION="${AWS::Region}"
+          AWS_ACCOUNT_ID="${AWS::AccountId}"
+          SECRET_ARN="${AppSecret}"
+          EOF
+          chmod 600 /etc/finlogix.env
+
+          cat <<'DEPLOY_EOF' > /usr/local/bin/deploy-containers.sh
+          #!/bin/bash
+          set -euo pipefail
+
+          if [ "$#" -lt 2 ] || [ -z "$1" ] || [ -z "$2" ]; then
+            echo "Uso: $0 <frontend_image_uri> <backend_image_uri>" >&2
+            exit 1
+          fi
+
+          FRONTEND_IMAGE="$1"
+          BACKEND_IMAGE="$2"
+
+          # shellcheck disable=SC1091
+          source /etc/finlogix.env
+
+          docker network inspect finlogix-net >/dev/null 2>&1 || docker network create finlogix-net
+
+          aws ecr get-login-password --region "$AWS_REGION" \
+            | docker login --username AWS --password-stdin "$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com"
+
+          docker pull "$BACKEND_IMAGE"
+          docker pull "$FRONTEND_IMAGE"
+
+          docker rm -f frontend backend || true
+
+          docker run -d \
+            --name backend \
+            --network finlogix-net \
+            --restart unless-stopped \
+            -p 8000:8000 \
+            --read-only \
+            --tmpfs /tmp:rw,nosuid,nodev,uid=10001,gid=10001 \
+            --security-opt no-new-privileges:true \
+            --cap-drop ALL \
+            -e SECRET_ARN="$SECRET_ARN" \
+            -e AWS_REGION="$AWS_REGION" \
+            -e AWS_DEFAULT_REGION="$AWS_REGION" \
+            "$BACKEND_IMAGE"
+
+          docker run -d \
+            --name frontend \
+            --network finlogix-net \
+            --restart unless-stopped \
+            -p 8080:8080 \
+            --read-only \
+            --tmpfs /tmp:rw,nosuid,nodev,uid=101,gid=101 \
+            --tmpfs /var/cache/nginx:rw,nosuid,nodev,uid=101,gid=101 \
+            --tmpfs /etc/nginx/conf.d:rw,nosuid,nodev,uid=101,gid=101 \
+            --security-opt no-new-privileges:true \
+            --cap-drop ALL \
+            -e BACKEND_UPSTREAM="backend:8000" \
+            "$FRONTEND_IMAGE"
+
+          docker image prune -f || true
+          DEPLOY_EOF
+          chmod 755 /usr/local/bin/deploy-containers.sh
+
+          /usr/local/bin/deploy-containers.sh "${FrontendImageUri}" "${BackendImageUri}"
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-${Environment}-node-az2"
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ===========================================================================
+  # 5. APPLICATION LOAD BALANCER MULTI-AZ, TARGET GROUPS Y LISTENER RULES
+  # ===========================================================================
+  ApplicationLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    # checkov:skip=CKV_AWS_91:AuditLogsBucketPolicy usa permisos minimos exclusivos para CloudTrail sin mezclar logs ELB ni crear buckets extra en Learner Lab
+    Properties:
+      Name: !Sub "${ProjectName}-${Environment}-alb"
+      Scheme: internet-facing
+      Type: application
+      IpAddressType: ipv4
+      Subnets:
+        - !Ref PublicSubnetAZ1
+        - !Ref PublicSubnetAZ2
+      SecurityGroups:
+        - !GetAtt ALBSecurityGroup.GroupId
+      LoadBalancerAttributes:
+        - Key: routing.http.drop_invalid_header_fields.enabled
+          Value: "true"
+        - Key: deletion_protection.enabled
+          Value: "false"
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  FrontendTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${ProjectName}-${Environment}-fe-tg"
+      VpcId: !Ref VPC
+      Protocol: HTTP
+      Port: 8080
+      TargetType: instance
+      HealthCheckEnabled: true
+      HealthCheckProtocol: HTTP
+      HealthCheckPort: "8080"
+      HealthCheckPath: /
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: "200"
+      Targets:
+        - Id: !Ref ComputeInstanceAZ1
+          Port: 8080
+        - Id: !Ref ComputeInstanceAZ2
+          Port: 8080
+
+  BackendTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${ProjectName}-${Environment}-be-tg"
+      VpcId: !Ref VPC
+      Protocol: HTTP
+      Port: 8000
+      TargetType: instance
+      HealthCheckEnabled: true
+      HealthCheckProtocol: HTTP
+      HealthCheckPort: "8000"
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: "200"
+      Targets:
+        - Id: !Ref ComputeInstanceAZ1
+          Port: 8000
+        - Id: !Ref ComputeInstanceAZ2
+          Port: 8000
+
+  HTTPListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    # checkov:skip=CKV_AWS_2:AWS Learner Lab sin dominio propio ni certificado ACM; la arquitectura requiere Listener HTTP 80
+    # checkov:skip=CKV_AWS_103:Listener HTTP 80 sin TLS por ausencia de dominio propio y certificado ACM en AWS Learner Lab
+    Properties:
+      LoadBalancerArn: !Ref ApplicationLoadBalancer
+      Protocol: HTTP
+      Port: 80
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref FrontendTargetGroup
+
+  BackendApiListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HTTPListener
+      Priority: 10
+      Conditions:
+        - Field: path-pattern
+          Values:
+            - /api/*
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref BackendTargetGroup
+
+  BackendHealthListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HTTPListener
+      Priority: 20
+      Conditions:
+        - Field: path-pattern
+          Values:
+            - /health
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref BackendTargetGroup
+
+Outputs:
+  ALBDNSName:
+    Description: Nombre DNS publico del Application Load Balancer Multi-AZ
+    Value: !GetAtt ApplicationLoadBalancer.DNSName
+
+  FrontendURL:
+    Description: URL publica de LogixPortal (Frontend)
+    Value: !Sub "http://${ApplicationLoadBalancer.DNSName}"
+
+  BackendHealthURL:
+    Description: URL del endpoint de salud de LogixPay-API (Backend)
+    Value: !Sub "http://${ApplicationLoadBalancer.DNSName}/health"
+
+  InstanceAZ1Id:
+    Description: ID de la instancia EC2 en us-east-1a
+    Value: !Ref ComputeInstanceAZ1
+
+  InstanceAZ2Id:
+    Description: ID de la instancia EC2 en us-east-1b
+    Value: !Ref ComputeInstanceAZ2
+
+  InstanceAZ1PublicIp:
+    Description: IP publica de la instancia EC2 en us-east-1a
+    Value: !GetAtt ComputeInstanceAZ1.PublicIp
+
+  InstanceAZ2PublicIp:
+    Description: IP publica de la instancia EC2 en us-east-1b
+    Value: !GetAtt ComputeInstanceAZ2.PublicIp
+
+  S3BucketName:
+    Description: Nombre del bucket S3 de auditoria CloudTrail
+    Value: !Ref AuditLogsBucket
+
+  SecretArn:
+    Description: ARN del secreto en AWS Secrets Manager
+    Value: !Ref AppSecret
