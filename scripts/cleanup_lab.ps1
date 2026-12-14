@@ -186,8 +186,8 @@ else {
     Write-Host "  Bucket '$bucketName' no existe o ya fue eliminado."
 }
 
-# 4. Purgar imagenes en ambos repositorios ECR
-Write-Host "[4/6] Eliminando imagenes de repositorios ECR (logix-frontend, logix-backend)..." -ForegroundColor Yellow
+# 4. Purgar imagenes (incluidas sin etiqueta) y forzar borrado de repositorios ECR
+Write-Host "[4/6] Eliminando imagenes y repositorios ECR (logix-frontend, logix-backend)..." -ForegroundColor Yellow
 foreach ($repo in @("logix-frontend", "logix-backend")) {
     $descRepo = Invoke-AwsCli -Arguments @("ecr", "describe-repositories", "--repository-names", $repo, "--region", $Region)
     if ($descRepo.ExitCode -ne 0) {
@@ -202,48 +202,50 @@ foreach ($repo in @("logix-frontend", "logix-backend")) {
 
     $rawIds = @($listImg.Output | ConvertFrom-Json)
     $imageIds = New-Object System.Collections.Generic.List[object]
+    $seenDigests = New-Object System.Collections.Generic.HashSet[string]
     foreach ($img in $rawIds) {
         if ($null -eq $img) { continue }
-        $entry = [ordered]@{}
         if ($img.PSObject.Properties["imageDigest"] -and -not [string]::IsNullOrWhiteSpace($img.imageDigest)) {
-            $entry["imageDigest"] = [string]$img.imageDigest
-        }
-        if ($img.PSObject.Properties["imageTag"] -and -not [string]::IsNullOrWhiteSpace($img.imageTag)) {
-            $entry["imageTag"] = [string]$img.imageTag
-        }
-        if ($entry.Count -gt 0) {
-            $imageIds.Add($entry)
-        }
-    }
-
-    if ($imageIds.Count -eq 0) {
-        Write-Host "  Repositorio ECR '$repo' ya esta vacio."
-        continue
-    }
-
-    for ($offset = 0; $offset -lt $imageIds.Count; $offset += 100) {
-        $count = [Math]::Min(100, $imageIds.Count - $offset)
-        $batch = @($imageIds.GetRange($offset, $count))
-        $batchJson = ConvertTo-Json -InputObject @($batch) -Depth 5
-        $tempEcrPath = Join-Path ([System.IO.Path]::GetTempPath()) ("finlogix-ecr-del-{0}.json" -f ([guid]::NewGuid().ToString("N")))
-        try {
-            Write-Utf8NoBomFile -Path $tempEcrPath -Content $batchJson
-            $delImg = Invoke-AwsCli -Arguments @(
-                "ecr", "batch-delete-image",
-                "--repository-name", $repo,
-                "--image-ids", "file://$tempEcrPath",
-                "--region", $Region,
-                "--output", "json"
-            )
-            if ($delImg.ExitCode -ne 0) {
-                throw "Error eliminando imagenes en ECR '$repo': $($delImg.Output)"
+            $digest = [string]$img.imageDigest
+            if ($seenDigests.Add($digest)) {
+                $imageIds.Add([ordered]@{ imageDigest = $digest })
             }
         }
-        finally {
-            Remove-Item -Path $tempEcrPath -Force -ErrorAction SilentlyContinue
+        elseif ($img.PSObject.Properties["imageTag"] -and -not [string]::IsNullOrWhiteSpace($img.imageTag)) {
+            $imageIds.Add([ordered]@{ imageTag = [string]$img.imageTag })
         }
     }
-    Write-Host "  Repositorio ECR '$repo' purgado ($($imageIds.Count) referencias eliminadas)." -ForegroundColor Green
+
+    if ($imageIds.Count -gt 0) {
+        for ($offset = 0; $offset -lt $imageIds.Count; $offset += 100) {
+            $count = [Math]::Min(100, $imageIds.Count - $offset)
+            $batch = @($imageIds.GetRange($offset, $count))
+            $batchJson = ConvertTo-Json -InputObject @($batch) -Depth 5
+            $tempEcrPath = Join-Path ([System.IO.Path]::GetTempPath()) ("finlogix-ecr-del-{0}.json" -f ([guid]::NewGuid().ToString("N")))
+            try {
+                Write-Utf8NoBomFile -Path $tempEcrPath -Content $batchJson
+                $delImg = Invoke-AwsCli -Arguments @(
+                    "ecr", "batch-delete-image",
+                    "--repository-name", $repo,
+                    "--image-ids", "file://$tempEcrPath",
+                    "--region", $Region,
+                    "--output", "json"
+                )
+                if ($delImg.ExitCode -ne 0) {
+                    Write-Host "  Advertencia al purgar digest en '$repo': $($delImg.Output)" -ForegroundColor Yellow
+                }
+            }
+            finally {
+                Remove-Item -Path $tempEcrPath -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+
+    $forceDelRepo = Invoke-AwsCli -Arguments @("ecr", "delete-repository", "--repository-name", $repo, "--force", "--region", $Region, "--output", "json")
+    if ($forceDelRepo.ExitCode -ne 0) {
+        throw "Error forzando borrado del repositorio ECR '$repo': $($forceDelRepo.Output)"
+    }
+    Write-Host "  Repositorio ECR '$repo' eliminado con --force ($($imageIds.Count) digests purgados)." -ForegroundColor Green
 }
 
 # 5. Eliminar stack finlogix-platform y esperar stack-delete-complete

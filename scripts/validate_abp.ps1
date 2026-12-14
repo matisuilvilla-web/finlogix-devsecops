@@ -48,6 +48,22 @@ function Invoke-AwsCli {
     }
 }
 
+function Get-SafeProperty {
+    param(
+        [Parameter(Mandatory = $false)]$Object,
+        [Parameter(Mandatory = $true)][string]$Name,
+        [string]$Default = "N/A"
+    )
+    if ($null -eq $Object) {
+        return $Default
+    }
+    $prop = $Object.PSObject.Properties[$Name]
+    if ($null -eq $prop -or $null -eq $prop.Value -or [string]::IsNullOrWhiteSpace([string]$prop.Value)) {
+        return $Default
+    }
+    return [string]$prop.Value
+}
+
 function Invoke-HealthProbe {
     param(
         [Parameter(Mandatory = $true)][string]$Url,
@@ -62,8 +78,8 @@ function Invoke-HealthProbe {
         $nodeHost = "N/A"
         try {
             $json = $body | ConvertFrom-Json
-            if ($null -ne $json.availability_zone) { $az = [string]$json.availability_zone }
-            if ($null -ne $json.hostname) { $nodeHost = [string]$json.hostname }
+            $az = Get-SafeProperty -Object $json -Name "availability_zone" -Default "N/A"
+            $nodeHost = Get-SafeProperty -Object $json -Name "hostname" -Default "N/A"
         }
         catch {
             # Respuesta no JSON (ej. HTML de frontend)
@@ -79,8 +95,12 @@ function Invoke-HealthProbe {
     }
     catch {
         $errStatus = 0
-        if ($_.Exception.Response -and $_.Exception.Response.StatusCode) {
-            $errStatus = [int]$_.Exception.Response.StatusCode
+        $respProp = $_.Exception.PSObject.Properties["Response"]
+        if ($null -ne $respProp -and $null -ne $respProp.Value) {
+            $scProp = $respProp.Value.PSObject.Properties["StatusCode"]
+            if ($null -ne $scProp -and $null -ne $scProp.Value) {
+                $errStatus = [int]$scProp.Value
+            }
         }
         return [pscustomobject]@{
             Timestamp        = $ts
@@ -159,7 +179,7 @@ function Wait-TargetGroupsHealthy {
             $data = $res.Output | ConvertFrom-Json
             foreach ($id in $InstanceIds) {
                 $match = $data.TargetHealthDescriptions | Where-Object { $_.Target.Id -eq $id } | Select-Object -First 1
-                $state = if ($match) { [string]$match.TargetHealth.State } else { "missing" }
+                $state = if ($match) { Get-SafeProperty -Object $match.TargetHealth -Name "State" -Default "missing" } else { "missing" }
                 $summaryParts.Add("$id=$state")
                 if ($state -ne "healthy") {
                     $allHealthy = $false
@@ -358,8 +378,11 @@ if ($OnlyTest -in @("All", "2")) {
                 $lines2.Add("")
                 $lines2.Add("Estado BackendTargetGroup durante failover:")
                 $tgFailData = $tgFailRes.Output | ConvertFrom-Json
-                foreach ($desc in $tgFailData.TargetHealthDescriptions) {
-                    $lines2.Add("  - Target=$($desc.Target.Id):$($desc.Target.Port) | State=$($desc.TargetHealth.State) | Reason=$($desc.TargetHealth.Reason)")
+                foreach ($desc in @($tgFailData.TargetHealthDescriptions)) {
+                    $thState  = Get-SafeProperty -Object $desc.TargetHealth -Name "State" -Default "unknown"
+                    $thReason = Get-SafeProperty -Object $desc.TargetHealth -Name "Reason" -Default "N/A"
+                    $thDesc   = Get-SafeProperty -Object $desc.TargetHealth -Name "Description" -Default "N/A"
+                    $lines2.Add("  - Target=$($desc.Target.Id):$($desc.Target.Port) | State=$thState | Reason=$thReason | Description=$thDesc")
                 }
             }
         }
@@ -542,8 +565,8 @@ if ($OnlyTest -in @("All", "3")) {
                 $invObj = $invRes.Output | ConvertFrom-Json
                 $ssmStatus = [string]$invObj.Status
                 if ($ssmStatus -in @("Success", "Failed", "Cancelled", "TimedOut")) {
-                    $ssmStdout = [string]$invObj.StandardOutputContent
-                    $ssmStderr = [string]$invObj.StandardErrorContent
+                    $ssmStdout = Get-SafeProperty -Object $invObj -Name "StandardOutputContent" -Default ""
+                    $ssmStderr = Get-SafeProperty -Object $invObj -Name "StandardErrorContent" -Default ""
                     break
                 }
             }
@@ -701,11 +724,12 @@ if ($OnlyTest -in @("All", "4")) {
 
         $errorCode = "-"
         $sourceIp = "-"
-        if ($ev.CloudTrailEvent) {
+        $ctEventJson = Get-SafeProperty -Object $ev -Name "CloudTrailEvent" -Default ""
+        if (-not [string]::IsNullOrWhiteSpace($ctEventJson)) {
             try {
-                $detail = $ev.CloudTrailEvent | ConvertFrom-Json
-                if ($detail.errorCode) { $errorCode = [string]$detail.errorCode }
-                if ($detail.sourceIPAddress) { $sourceIp = [string]$detail.sourceIPAddress }
+                $detail = $ctEventJson | ConvertFrom-Json
+                $errorCode = Get-SafeProperty -Object $detail -Name "errorCode" -Default "-"
+                $sourceIp = Get-SafeProperty -Object $detail -Name "sourceIPAddress" -Default "-"
             }
             catch {
                 # Mantener valores por defecto si no se puede parsear CloudTrailEvent
@@ -715,15 +739,15 @@ if ($OnlyTest -in @("All", "4")) {
         $relevantRows.Add([pscustomobject]@{
             EventTime   = ([datetime]$ev.EventTime).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
             EventName   = [string]$ev.EventName
-            Username    = if ($ev.Username) { [string]$ev.Username } else { "-" }
-            EventSource = [string]$ev.EventSource
+            Username    = Get-SafeProperty -Object $ev -Name "Username" -Default "-"
+            EventSource = Get-SafeProperty -Object $ev -Name "EventSource" -Default "-"
             ErrorCode   = $errorCode
             SourceIP    = $sourceIp
-            EventId     = [string]$ev.EventId
+            EventId     = Get-SafeProperty -Object $ev -Name "EventId" -Default "-"
         })
     }
 
-    $sortedRows = $relevantRows | Sort-Object EventTime -Descending
+    $sortedRows = @($relevantRows | Sort-Object EventTime -Descending)
 
     $lines4 = New-Object System.Collections.Generic.List[string]
     $lines4.Add("================================================================================")
@@ -732,8 +756,8 @@ if ($OnlyTest -in @("All", "4")) {
     $lines4.Add("Fecha UTC         : $((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))")
     $lines4.Add("Trail Name        : $CloudTrailName")
     if ($trailStatusObj) {
-        $lines4.Add("IsLogging         : $($trailStatusObj.IsLogging)")
-        $lines4.Add("LatestDeliveryTime: $($trailStatusObj.LatestDeliveryTime)")
+        $lines4.Add("IsLogging         : $(Get-SafeProperty -Object $trailStatusObj -Name 'IsLogging' -Default 'N/A')")
+        $lines4.Add("LatestDeliveryTime: $(Get-SafeProperty -Object $trailStatusObj -Name 'LatestDeliveryTime' -Default 'N/A')")
     }
     $lines4.Add("Eventos analizados: $($eventsById.Count) unicos (50 recientes + filtros por EventName)")
     $lines4.Add("Conteo por evento : $(($countsByName.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', ')")
