@@ -28,3 +28,4 @@ Thumbs.db
 # Evidencias locales (contienen metadatos STS de CloudTrail) e informes PDF compilados
 docs/evidencias/
 *.pdf
+AGENTS.md
